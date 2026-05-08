@@ -1,0 +1,8 @@
+<launch>
+  <node pkg="automine_3d_bbs"
+        type="bbs3d_cpu_offline"
+        name="bbs3d_cpu_offline"
+        output="screen">
+    <rosparam command="load" file="$(find automine_3d_bbs)/config/offline_cpu.yaml" />
+  </node>
+</launch>

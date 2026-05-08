@@ -1,0 +1,36 @@
+map_path: /home/qishi/catkin_ws/src/FAST_LIO/PCD/scans.pcd
+scan_path: /home/qishi/datasets/automine_3d_bbs_output/source_scan_t75.pcd
+source_meta_path: /home/qishi/datasets/automine_3d_bbs_output/source_scan_t75.txt
+reference_pose_csv: /home/qishi/catkin_ws/src/FAST_LIO/Log/fast_lio_odom.csv
+
+output_aligned_scan_path: /home/qishi/datasets/automine_3d_bbs_output/bbs3d_single_aligned_t75.pcd
+output_overlay_path: /home/qishi/datasets/automine_3d_bbs_output/bbs3d_single_overlay_t75.pcd
+output_summary_path: /home/qishi/datasets/automine_3d_bbs_output/bbs3d_single_summary_t75.csv
+
+min_level_res: 1.0
+max_level: 6
+num_threads: 4
+timeout_msec: 0
+
+# Start permissive for diagnosis. Increase later after the pipeline is stable.
+score_threshold_percentage: 0.0
+
+min_scan_range: 1.0
+max_scan_range: 120.0
+map_leaf_size: 0.8
+scan_leaf_size: 0.6
+
+search_padding_xy: 0.0
+search_padding_z: 0.0
+
+# 3d_bbs works much better when the scan is gravity-aligned.
+min_roll: -0.02
+max_roll: 0.02
+min_pitch: -0.02
+max_pitch: 0.02
+min_yaw: 0.0
+max_yaw: 6.28318530718
+
+reference_pose_tolerance_sec: 0.2
+overlay_crop_radius_m: 60.0
+
