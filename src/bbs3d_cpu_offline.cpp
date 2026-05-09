@@ -12,6 +12,9 @@
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
+#include <pcl/registration/gicp.h>
+#include <pcl/registration/icp.h>
+#include <pcl/registration/ndt.h>
 
 #include <cpu_bbs3d/bbs3d.hpp>
 
@@ -22,6 +25,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -40,6 +44,16 @@ struct TimedPose
 {
   double stamp = 0.0;
   Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+};
+
+struct RefinementResult
+{
+  std::string method = "gicp";
+  bool converged = false;
+  double fitness = std::numeric_limits<double>::infinity();
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  CloudPtr aligned_scan;
+  CloudPtr target_map;
 };
 
 bool LoadPcdFile(const std::string& path, CloudPtr cloud)
@@ -393,13 +407,16 @@ ColorCloudPtr MakeOverlayCloud(const CloudPtr& map, const CloudPtr& aligned_scan
 
 bool SaveSummary(const std::string& path,
                  double anchor_stamp,
-                 const Eigen::Matrix4d& estimated_pose,
+                 const Eigen::Matrix4d& coarse_pose,
                  bool have_reference,
                  const TimedPose& reference_pose,
-                 double translation_error,
-                 double yaw_error_deg,
-                 double elapsed_time_ms,
-                 int best_score)
+                 double coarse_translation_error,
+                 double coarse_yaw_error_deg,
+                 double coarse_elapsed_time_ms,
+                 int coarse_best_score,
+                 const RefinementResult& refine_result,
+                 double refine_translation_error,
+                 double refine_yaw_error_deg)
 {
   std::ofstream output(path);
   if (!output.is_open())
@@ -407,17 +424,36 @@ bool SaveSummary(const std::string& path,
     return false;
   }
 
-  output << "anchor_stamp,estimate_x,estimate_y,estimate_z,estimate_yaw_deg,best_score,elapsed_time_ms,";
-  output << "reference_stamp,reference_x,reference_y,reference_z,reference_yaw_deg,translation_error_m,yaw_error_deg\n";
+  output << "anchor_stamp,"
+         << "coarse_x,coarse_y,coarse_z,coarse_yaw_deg,coarse_best_score,coarse_elapsed_time_ms,"
+         << "refine_method,refine_converged,refine_fitness,refine_x,refine_y,refine_z,refine_yaw_deg,"
+         << "refine_delta_translation_m,refine_delta_yaw_deg,"
+         << "reference_stamp,reference_x,reference_y,reference_z,reference_yaw_deg,"
+         << "coarse_translation_error_m,coarse_yaw_error_deg,"
+         << "refine_translation_error_m,refine_yaw_error_deg\n";
+
+  const double refine_delta_translation =
+    (refine_result.pose.block<3, 1>(0, 3) - coarse_pose.block<3, 1>(0, 3)).norm();
+  const double refine_delta_yaw_deg =
+    NormalizeAngle(YawFromMatrix(refine_result.pose) - YawFromMatrix(coarse_pose)) * 180.0 / M_PI;
 
   output << std::fixed << std::setprecision(9)
          << anchor_stamp << ','
-         << estimated_pose(0, 3) << ','
-         << estimated_pose(1, 3) << ','
-         << estimated_pose(2, 3) << ','
-         << (YawFromMatrix(estimated_pose) * 180.0 / M_PI) << ','
-         << best_score << ','
-         << elapsed_time_ms << ',';
+         << coarse_pose(0, 3) << ','
+         << coarse_pose(1, 3) << ','
+         << coarse_pose(2, 3) << ','
+         << (YawFromMatrix(coarse_pose) * 180.0 / M_PI) << ','
+         << coarse_best_score << ','
+         << coarse_elapsed_time_ms << ','
+         << refine_result.method << ','
+         << (refine_result.converged ? 1 : 0) << ','
+         << refine_result.fitness << ','
+         << refine_result.pose(0, 3) << ','
+         << refine_result.pose(1, 3) << ','
+         << refine_result.pose(2, 3) << ','
+         << (YawFromMatrix(refine_result.pose) * 180.0 / M_PI) << ','
+         << refine_delta_translation << ','
+         << refine_delta_yaw_deg << ',';
 
   if (have_reference)
   {
@@ -426,15 +462,99 @@ bool SaveSummary(const std::string& path,
            << reference_pose.pose(1, 3) << ','
            << reference_pose.pose(2, 3) << ','
            << (YawFromMatrix(reference_pose.pose) * 180.0 / M_PI) << ','
-           << translation_error << ','
-           << yaw_error_deg << '\n';
+           << coarse_translation_error << ','
+           << coarse_yaw_error_deg << ','
+           << refine_translation_error << ','
+           << refine_yaw_error_deg << '\n';
   }
   else
   {
-    output << ",,,,,,\n";
+    output << ",,,,,,,,,\n";
   }
 
   return true;
+}
+
+RefinementResult RunRefinement(const CloudPtr& source_scan,
+                               const CloudPtr& full_map,
+                               const Eigen::Matrix4d& coarse_pose,
+                               const std::string& method,
+                               double crop_radius,
+                               double max_correspondence_distance,
+                               int max_iterations,
+                               double transformation_epsilon,
+                               double euclidean_fitness_epsilon,
+                               double ndt_resolution,
+                               double ndt_step_size)
+{
+  RefinementResult result;
+  result.method = method;
+  result.pose = coarse_pose;
+  result.aligned_scan.reset(new CloudT());
+  result.target_map = CropMapAroundPose(full_map, coarse_pose, crop_radius);
+  if (!source_scan || !result.target_map || source_scan->empty() || result.target_map->empty())
+  {
+    return result;
+  }
+
+  if (method == "icp")
+  {
+    pcl::IterativeClosestPoint<PointT, PointT> icp;
+    icp.setInputSource(source_scan);
+    icp.setInputTarget(result.target_map);
+    icp.setMaxCorrespondenceDistance(max_correspondence_distance);
+    icp.setMaximumIterations(max_iterations);
+    icp.setTransformationEpsilon(transformation_epsilon);
+    icp.setEuclideanFitnessEpsilon(euclidean_fitness_epsilon);
+    icp.align(*result.aligned_scan, coarse_pose.cast<float>());
+    result.converged = icp.hasConverged();
+    result.fitness = icp.getFitnessScore();
+    if (result.converged)
+    {
+      result.pose = icp.getFinalTransformation().cast<double>();
+    }
+  }
+  else if (method == "ndt")
+  {
+    pcl::NormalDistributionsTransform<PointT, PointT> ndt;
+    ndt.setInputSource(source_scan);
+    ndt.setInputTarget(result.target_map);
+    ndt.setResolution(ndt_resolution);
+    ndt.setStepSize(ndt_step_size);
+    ndt.setMaximumIterations(max_iterations);
+    ndt.setTransformationEpsilon(transformation_epsilon);
+    ndt.setEuclideanFitnessEpsilon(euclidean_fitness_epsilon);
+    ndt.align(*result.aligned_scan, coarse_pose.cast<float>());
+    result.converged = ndt.hasConverged();
+    result.fitness = ndt.getFitnessScore();
+    if (result.converged)
+    {
+      result.pose = ndt.getFinalTransformation().cast<double>();
+    }
+  }
+  else
+  {
+    pcl::GeneralizedIterativeClosestPoint<PointT, PointT> gicp;
+    gicp.setInputSource(source_scan);
+    gicp.setInputTarget(result.target_map);
+    gicp.setMaxCorrespondenceDistance(max_correspondence_distance);
+    gicp.setMaximumIterations(max_iterations);
+    gicp.setTransformationEpsilon(transformation_epsilon);
+    gicp.setEuclideanFitnessEpsilon(euclidean_fitness_epsilon);
+    gicp.align(*result.aligned_scan, coarse_pose.cast<float>());
+    result.converged = gicp.hasConverged();
+    result.fitness = gicp.getFitnessScore();
+    if (result.converged)
+    {
+      result.pose = gicp.getFinalTransformation().cast<double>();
+    }
+  }
+
+  if (!result.converged)
+  {
+    pcl::transformPointCloud(*source_scan, *result.aligned_scan, coarse_pose.cast<float>());
+  }
+  return result;
 }
 
 }  // namespace
@@ -478,6 +598,14 @@ int main(int argc, char** argv)
   double max_yaw = 2.0 * M_PI;
   double reference_pose_tolerance_sec = 0.2;
   double overlay_crop_radius_m = 60.0;
+  std::string refinement_method = "gicp";
+  double refine_crop_radius_m = 40.0;
+  double refine_max_correspondence_distance = 2.0;
+  int refine_max_iterations = 50;
+  double refine_transformation_epsilon = 1e-3;
+  double refine_euclidean_fitness_epsilon = 1e-3;
+  double refine_ndt_resolution = 2.0;
+  double refine_ndt_step_size = 0.2;
 
   nh.param("min_level_res", min_level_res, min_level_res);
   nh.param("max_level", max_level, max_level);
@@ -498,6 +626,19 @@ int main(int argc, char** argv)
   nh.param("max_yaw", max_yaw, max_yaw);
   nh.param("reference_pose_tolerance_sec", reference_pose_tolerance_sec, reference_pose_tolerance_sec);
   nh.param("overlay_crop_radius_m", overlay_crop_radius_m, overlay_crop_radius_m);
+  nh.param<std::string>("refinement_method", refinement_method, refinement_method);
+  nh.param("refine_crop_radius_m", refine_crop_radius_m, refine_crop_radius_m);
+  nh.param("refine_max_correspondence_distance", refine_max_correspondence_distance, refine_max_correspondence_distance);
+  nh.param("refine_max_iterations", refine_max_iterations, refine_max_iterations);
+  nh.param("refine_transformation_epsilon", refine_transformation_epsilon, refine_transformation_epsilon);
+  nh.param("refine_euclidean_fitness_epsilon", refine_euclidean_fitness_epsilon, refine_euclidean_fitness_epsilon);
+  nh.param("refine_ndt_resolution", refine_ndt_resolution, refine_ndt_resolution);
+  nh.param("refine_ndt_step_size", refine_ndt_step_size, refine_ndt_step_size);
+  if (refinement_method != "icp" && refinement_method != "gicp" && refinement_method != "ndt")
+  {
+    ROS_ERROR_STREAM("Unsupported refinement_method: " << refinement_method << ". Expected 'icp', 'gicp', or 'ndt'.");
+    return 1;
+  }
 
   if (scan_path.empty())
   {
@@ -569,8 +710,8 @@ int main(int argc, char** argv)
     return 2;
   }
 
-  const Eigen::Matrix4d pose = bbs3d.get_global_pose();
-  ROS_INFO_STREAM("Estimated coarse pose:\n" << pose);
+  const Eigen::Matrix4d coarse_pose = bbs3d.get_global_pose();
+  ROS_INFO_STREAM("Estimated coarse pose:\n" << coarse_pose);
 
   double anchor_stamp = std::numeric_limits<double>::quiet_NaN();
   if (!source_meta_path.empty())
@@ -588,8 +729,8 @@ int main(int argc, char** argv)
 
   TimedPose reference_pose;
   bool have_reference = false;
-  double translation_error = std::numeric_limits<double>::quiet_NaN();
-  double yaw_error_deg = std::numeric_limits<double>::quiet_NaN();
+  double coarse_translation_error = std::numeric_limits<double>::quiet_NaN();
+  double coarse_yaw_error_deg = std::numeric_limits<double>::quiet_NaN();
   if (!reference_pose_csv.empty() && std::isfinite(anchor_stamp))
   {
     std::vector<TimedPose> reference_poses;
@@ -597,11 +738,11 @@ int main(int argc, char** argv)
         LookupNearestPose(reference_poses, anchor_stamp, reference_pose_tolerance_sec, &reference_pose))
     {
       have_reference = true;
-      translation_error = (pose.block<3, 1>(0, 3) - reference_pose.pose.block<3, 1>(0, 3)).norm();
-      yaw_error_deg = NormalizeAngle(YawFromMatrix(pose) - YawFromMatrix(reference_pose.pose)) * 180.0 / M_PI;
+      coarse_translation_error = (coarse_pose.block<3, 1>(0, 3) - reference_pose.pose.block<3, 1>(0, 3)).norm();
+      coarse_yaw_error_deg = NormalizeAngle(YawFromMatrix(coarse_pose) - YawFromMatrix(reference_pose.pose)) * 180.0 / M_PI;
       ROS_INFO_STREAM("Reference stamp: " << reference_pose.stamp
-                      << " translation_error[m]=" << translation_error
-                      << " yaw_error[deg]=" << yaw_error_deg);
+                      << " coarse_translation_error[m]=" << coarse_translation_error
+                      << " coarse_yaw_error[deg]=" << coarse_yaw_error_deg);
     }
     else
     {
@@ -610,7 +751,7 @@ int main(int argc, char** argv)
   }
 
   CloudPtr aligned_scan(new CloudT());
-  pcl::transformPointCloud(*filtered_scan, *aligned_scan, pose.cast<float>());
+  pcl::transformPointCloud(*filtered_scan, *aligned_scan, coarse_pose.cast<float>());
   if (!output_aligned_scan_path.empty())
   {
     if (pcl::io::savePCDFileBinary(output_aligned_scan_path, *aligned_scan) != 0)
@@ -623,10 +764,38 @@ int main(int argc, char** argv)
     }
   }
 
+  RefinementResult refine_result = RunRefinement(filtered_scan,
+                                                 filtered_map,
+                                                 coarse_pose,
+                                                 refinement_method,
+                                                 refine_crop_radius_m,
+                                                 refine_max_correspondence_distance,
+                                                 refine_max_iterations,
+                                                 refine_transformation_epsilon,
+                                                 refine_euclidean_fitness_epsilon,
+                                                 refine_ndt_resolution,
+                                                 refine_ndt_step_size);
+  ROS_INFO_STREAM("Refinement (" << refinement_method << "): converged="
+                  << (refine_result.converged ? "true" : "false")
+                  << " fitness=" << refine_result.fitness);
+
+  double refine_translation_error = std::numeric_limits<double>::quiet_NaN();
+  double refine_yaw_error_deg = std::numeric_limits<double>::quiet_NaN();
+  if (have_reference)
+  {
+    refine_translation_error =
+      (refine_result.pose.block<3, 1>(0, 3) - reference_pose.pose.block<3, 1>(0, 3)).norm();
+    refine_yaw_error_deg =
+      NormalizeAngle(YawFromMatrix(refine_result.pose) - YawFromMatrix(reference_pose.pose)) * 180.0 / M_PI;
+    ROS_INFO_STREAM("Refinement reference error: translation[m]=" << refine_translation_error
+                    << " yaw[deg]=" << refine_yaw_error_deg);
+  }
+
   if (!output_overlay_path.empty())
   {
-    CloudPtr cropped_map = CropMapAroundPose(filtered_map, pose, overlay_crop_radius_m);
-    ColorCloudPtr overlay = MakeOverlayCloud(cropped_map, aligned_scan);
+    CloudPtr overlay_map = CropMapAroundPose(filtered_map, refine_result.pose, overlay_crop_radius_m);
+    CloudPtr overlay_scan = refine_result.aligned_scan ? refine_result.aligned_scan : aligned_scan;
+    ColorCloudPtr overlay = MakeOverlayCloud(overlay_map, overlay_scan);
     if (pcl::io::savePCDFileBinary(output_overlay_path, *overlay) != 0)
     {
       ROS_WARN_STREAM("Failed to save overlay cloud to: " << output_overlay_path);
@@ -641,13 +810,16 @@ int main(int argc, char** argv)
   {
     if (!SaveSummary(output_summary_path,
                      anchor_stamp,
-                     pose,
+                     coarse_pose,
                      have_reference,
                      reference_pose,
-                     translation_error,
-                     yaw_error_deg,
+                     coarse_translation_error,
+                     coarse_yaw_error_deg,
                      bbs3d.get_elapsed_time(),
-                     bbs3d.get_best_score()))
+                     bbs3d.get_best_score(),
+                     refine_result,
+                     refine_translation_error,
+                     refine_yaw_error_deg))
     {
       ROS_WARN_STREAM("Failed to save summary to: " << output_summary_path);
     }
