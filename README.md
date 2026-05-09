@@ -15,18 +15,21 @@ This package provides:
 - A bag-to-PCD export script for generating source scans at configurable times
 - An offline relocalization node for evaluating source scans against a FAST-LIO
   global map
+- Optional local refinement after coarse global localization using `gicp`,
+  `icp`, or `ndt`
 - Optional comparison against FAST-LIO reference odometry from CSV
 - Output artifacts for inspection:
-  - aligned source scan
-  - local overlay cloud
-  - summary CSV
+  - coarse aligned source scan
+  - refined local overlay cloud
+  - coarse + refine summary CSV
 
 The intended workflow is:
 
 1. Build a global map with FAST-LIO and save it as PCD
 2. Export one source scan, or a small multi-frame source cloud, from a rosbag
-3. Run `3d_bbs` offline against the map
-4. Inspect the estimated coarse pose and alignment quality
+3. Run `3d_bbs` offline against the map for coarse global relocalization
+4. Refine locally with `gicp`, `icp`, or `ndt`
+5. Inspect coarse and refined alignment quality
 
 ## Repository Layout
 
@@ -114,36 +117,51 @@ This reference is only used for evaluation. It does not initialize `3d_bbs`.
 The helper script exports a source scan PCD from a rosbag at a configurable
 trigger time.
 
-### Single-frame export
+The recommended usage is config-driven. Edit:
 
 ```bash
-rosrun automine_3d_bbs export_source_scan_from_bag.py \
-  --bag-path /path/to/input.bag \
-  --cloud-topic /ouster_lidar/points \
-  --trigger-sec 34.0 \
-  --trigger-relative \
-  --num-scans 1 \
-  --min-range 1.0 \
-  --max-range 120.0 \
-  --output /path/to/source_scan_single.pcd
+/path/to/catkin_ws/src/automine_3d_bbs/config/export_source_scan.yaml
 ```
 
-### Multi-frame export with pose compensation
+then run:
 
 ```bash
 rosrun automine_3d_bbs export_source_scan_from_bag.py \
-  --bag-path /path/to/input.bag \
-  --cloud-topic /ouster_lidar/points \
-  --trigger-sec 34.0 \
-  --trigger-relative \
-  --mode pose \
-  --pose-csv /path/to/fast_lio_odom.csv \
-  --scans-before 1 \
-  --scans-after 2 \
-  --min-range 1.0 \
-  --max-range 120.0 \
-  --voxel-leaf 0.2 \
-  --output /path/to/source_scan_pose.pcd
+  --config /path/to/catkin_ws/src/automine_3d_bbs/config/export_source_scan.yaml
+```
+
+The provided default config demonstrates a 3-frame pose-compensated export.
+
+### Minimal config fields
+
+- `bag_path`
+- `cloud_topic`
+- `trigger_sec`
+- `trigger_mode`
+- `mode`
+- `pose_csv`
+- `scans_before`
+- `scans_after`
+- `min_range`
+- `max_range`
+- `voxel_leaf`
+- `output`
+
+### Example modes
+
+Single-frame export:
+
+```yaml
+mode: raw
+num_scans: 1
+```
+
+Three-frame pose-compensated export:
+
+```yaml
+mode: pose
+scans_before: 1
+scans_after: 1
 ```
 
 ### Export outputs
@@ -184,6 +202,12 @@ Important fields:
 - `min_roll`, `max_roll`
 - `min_pitch`, `max_pitch`
 - `min_yaw`, `max_yaw`
+- `refinement_method`
+- `refine_crop_radius_m`
+- `refine_max_correspondence_distance`
+- `refine_max_iterations`
+- `refine_ndt_resolution`
+- `refine_ndt_step_size`
 
 ### Launch
 
@@ -209,15 +233,33 @@ roslaunch automine_3d_bbs offline_cpu.launch
 The offline node can generate:
 
 - `aligned_scan.pcd`
-  - source scan transformed by the estimated coarse pose
+  - source scan transformed by the coarse `3d_bbs` pose
 - `overlay.pcd`
-  - cropped global map in gray plus aligned scan in red
+  - cropped local map in gray plus refined scan in red
 - `summary.csv`
-  - anchor timestamp, estimated pose, optional reference pose, translation
-    error, yaw error, best score, and runtime
+  - anchor timestamp
+  - coarse pose, coarse score, coarse runtime
+  - refinement method and convergence result
+  - refined pose and refined delta from coarse
+  - optional FAST-LIO reference pose
+  - coarse and refined translation/yaw error
 
 The overlay is not rendered against the full map. It is rendered against a
 cropped local map centered on the estimated pose using `overlay_crop_radius_m`.
+
+`refinement_method` supports:
+
+- `gicp`
+  - default
+  - usually more robust when source and map densities differ
+  - usually more tolerant of imperfect coarse initialization
+- `icp`
+  - simpler baseline
+  - can still be useful when local geometry is strong and density is similar
+- `ndt`
+  - voxel-distribution-based local refinement
+  - can be more tolerant than plain ICP when nearest-neighbor correspondences are unstable
+  - often worth trying in sparse or locally repetitive regions, but still depends on a correct coarse basin
 
 ## Parameter Notes
 
@@ -251,8 +293,8 @@ to widen them.
 - CPU-only integration at the moment; CUDA is not wired into this package
 - Offline workflow only; no live ROS topic relocalization node yet
 - The package assumes the upstream `src/3d_bbs` checkout already exists
-- Coarse pose only; no NDT/GICP refinement is performed inside
-  `bbs3d_cpu_offline`
+- Refinement is local only; global failure cases at the coarse stage cannot be
+  repaired by `gicp`, `icp`, or `ndt`
 - Runtime can become large if:
   - the map is dense
   - scan filtering is weak

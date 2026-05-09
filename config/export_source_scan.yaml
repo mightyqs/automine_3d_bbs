@@ -1,0 +1,20 @@
+bag_path: /home/qishi/datasets/AutoMine-Nav/docs/2022_09_08_SUV_param/2022_09_08_SUV_01_1K.bag
+cloud_topic: /ouster_lidar/points
+clock_topic: /clock
+
+trigger_sec: 90.0
+trigger_mode: relative
+
+mode: pose
+pose_csv: /home/qishi/catkin_ws/src/FAST_LIO/Log/fast_lio_odom.csv
+pose_tolerance: 0.2
+
+scans_before: 1
+scans_after: 1
+
+min_range: 1.0
+max_range: 120.0
+voxel_leaf: 0.2
+
+output: /home/qishi/datasets/automine_3d_bbs_output/source_scan_t90_pose3.pcd
+frame_id: body

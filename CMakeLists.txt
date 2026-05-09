@@ -11,7 +11,7 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(Eigen3 REQUIRED)
-find_package(PCL REQUIRED COMPONENTS common io filters)
+find_package(PCL REQUIRED COMPONENTS common io filters registration)
 find_package(Boost REQUIRED COMPONENTS filesystem system)
 find_package(OpenMP)
 
